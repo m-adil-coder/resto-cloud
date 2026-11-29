@@ -1980,7 +1980,24 @@ function canAccessSection(sec) {
 const $ = (id) => document.getElementById(id)
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
 const rs = (n) => 'Rs ' + Number(n || 0).toLocaleString('en-US', { maximumFractionDigits: 2 })
-const pad = (n) => String(n ?? 0).padStart(4, '0')
+const numFmt = (n) => Number(n || 0).toLocaleString('en-US', { maximumFractionDigits: 2 })
+const pad = (n) => {
+  const v = parseInt(n, 10)
+  return Number.isFinite(v) && v > 0 ? String(v) : String(n ?? '').replace(/^0+(?=\d)/, '') || '0'
+}
+function getLastKnownBillNo() {
+  return Math.max(0, Number(lsGet('last_known_bill_no', 0)) || 0)
+}
+function noteKnownBillNo(n) {
+  const v = Math.floor(Number(n) || 0)
+  if (v > getLastKnownBillNo()) lsSet('last_known_bill_no', v)
+  return v
+}
+function bumpLocalBillNo() {
+  const next = getLastKnownBillNo() + 1
+  lsSet('last_known_bill_no', next)
+  return next
+}
 const p2 = (n) => String(n).padStart(2, '0')
 const fmt = (d) => d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate())
 const parse = (s) => { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d) }
@@ -2355,6 +2372,72 @@ function cleanPrintText(str) {
   return String(str || '').replace(/[\u{1F600}-\u{1F64F}\u{1F300}-\u{1F5FF}\u{1F680}-\u{1F6FF}\u{1F1E0}-\u{1F1FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}\u{FE00}-\u{FE0F}\u{1F900}-\u{1F9FF}\u{1FA70}-\u{1FAFF}]/gu, '').trim()
 }
 
+function parseDateTimeParts(val) {
+  const p2 = (n) => String(n).padStart(2, '0')
+  const fmtTime = (h24, min) => {
+    const ap = h24 >= 12 ? 'PM' : 'AM'
+    const h12 = h24 % 12 || 12
+    return `${h12}:${p2(min)} ${ap}`
+  }
+  if (!val) {
+    const d = new Date()
+    return {
+      date: `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`,
+      time: fmtTime(d.getHours(), d.getMinutes())
+    }
+  }
+  const s = String(val).trim()
+  const timeOnly = s.match(/^(\d{1,2}):(\d{2})(?::\d{2})?$/)
+  if (timeOnly) {
+    return { date: '', time: fmtTime(parseInt(timeOnly[1], 10), parseInt(timeOnly[2], 10)) }
+  }
+  if (/^\d{1,2}:\d{2}\s*(AM|PM)$/i.test(s)) {
+    return { date: '', time: s.toUpperCase() }
+  }
+  const dtMatch = s.match(/^(\d{4}-\d{2}-\d{2})[T\s](\d{1,2}):(\d{2})(?::\d{2})?$/)
+  if (dtMatch) {
+    return {
+      date: dtMatch[1],
+      time: fmtTime(parseInt(dtMatch[2], 10), parseInt(dtMatch[3], 10))
+    }
+  }
+  const d = new Date(s)
+  if (!isNaN(d.getTime())) {
+    return {
+      date: `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`,
+      time: fmtTime(d.getHours(), d.getMinutes())
+    }
+  }
+  return { date: s, time: '' }
+}
+
+function splitItemVariant(item) {
+  const rawName = String(item?.name || '').trim()
+  const explicitVar = String(item?.variant || item?.variant_name || '').trim()
+  const m = rawName.match(/^(.*?)\s*\(([^()]+)\)\s*$/)
+  if (m) {
+    return { name: m[1].trim(), variant: m[2].trim() }
+  }
+  return { name: rawName, variant: explicitVar }
+}
+
+function getFooterLines(footerSetting) {
+  if (footerSetting === undefined || footerSetting === null) {
+    return ['Thank you for dining with us!', 'Please visit again.']
+  }
+  return String(footerSetting).split('\n').map((l) => l.trim()).filter(Boolean)
+}
+
+function parseNoteLines(text) {
+  if (!text && !Array.isArray(text)) return []
+  if (Array.isArray(text)) return text.map((x) => String(x || '').trim()).filter(Boolean)
+  const clean = String(text)
+    .replace(/[\u{1F600}-\u{1F64F}\u{1F300}-\u{1F5FF}\u{1F680}-\u{1F6FF}\u{1F1E0}-\u{1F1FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}\u{FE00}-\u{FE0F}\u{1F900}-\u{1F9FF}\u{1FA70}-\u{1FAFF}]/gu, '')
+    .trim()
+  if (!clean) return []
+  return clean.split('\n').map((l) => l.replace(/^[•\-\*\s]+/, '').trim()).filter(Boolean)
+}
+
 // Convert receipt into ESC/POS bytes
 function generateEscPosBytes(bill, s) {
   const enc = new TextEncoder()
@@ -2365,82 +2448,127 @@ function generateEscPosBytes(bill, s) {
     for (const x of b) bytes.push(x)
   }
 
+  const design = String(s.receipt_design || '1')
+  const sz = String(s.receipt_size || 'medium').toLowerCase()
+  const isNarrow = sz === 'narrow'
+  const isFull = sz === 'full'
   const is58 = btPrinterWidth === '58'
-  const colWidth = is58 ? 32 : 48
+  const colWidth = isNarrow ? (is58 ? 42 : 64) : (is58 ? 32 : 48)
+
   const dash = '-'.repeat(colWidth) + '\n'
+  const solid = '_'.repeat(colWidth) + '\n'
+  const dbl = '='.repeat(colWidth) + '\n'
   const padRow = (label, val) => {
-    const l = String(label || '').slice(0, colWidth - 12)
+    const l = String(label || '').slice(0, Math.max(8, colWidth - String(val || '').length - 1))
     const v = String(val || '')
     return l + ' '.repeat(Math.max(1, colWidth - l.length - v.length)) + v + '\n'
   }
+  const { date, time } = parseDateTimeParts(bill.created_at)
+  const dtStr = [date, time].filter(Boolean).join(', ')
+  const oType = cleanPrintText(bill.order_type) || 'Dine-in'
+  const dine = oType === 'Dine-in' && bill.table_name
+  const typeTableStr = dine ? `${oType} | ${cleanPrintText(bill.table_name)}` : oType
 
   push([0x1B, 0x40]) // ESC @
+  push([0x1B, 0x4D, isNarrow ? 0x01 : 0x00]) // Font B for Narrow, Font A for Medium/Full
   push([0x1B, 0x61, 0x01]) // Center
 
-  push([0x1B, 0x21, 0x18])
-  pushText((cleanPrintText(s.restaurant_name) || 'RESTAURANT POS') + '\n')
-  push([0x1B, 0x21, 0x00])
-  if (s.address) pushText(cleanPrintText(s.address) + '\n')
-  if (s.phone) pushText('Tel: ' + cleanPrintText(s.phone) + '\n')
-  pushText(dash)
-
-  push([0x1B, 0x21, 0x08])
-  pushText(`Bill #: ${pad(bill.bill_no)}\n`)
-  if (bill.token_no) pushText(`Token #: ${bill.token_no}\n`)
-  push([0x1B, 0x21, 0x00])
-  pushText(dash)
+  if (design === '2') {
+    pushText(dbl)
+    push([0x1B, 0x21, isFull ? 0x30 : 0x08])
+    pushText((cleanPrintText(s.restaurant_name) || 'RESTAURANT POS').toUpperCase() + '\n')
+    push([0x1B, 0x21, 0x00])
+    if (isNarrow) {
+      const ap = [s.address ? cleanPrintText(s.address) : '', s.phone ? 'Tel: ' + cleanPrintText(s.phone) : ''].filter(Boolean).join(' • ')
+      if (ap) pushText(ap.slice(0, colWidth) + '\n')
+    } else {
+      if (s.address) pushText(cleanPrintText(s.address) + '\n')
+      if (s.phone) pushText('Tel: ' + cleanPrintText(s.phone) + '\n')
+    }
+    pushText(dbl)
+  } else {
+    push([0x1B, 0x21, isFull ? 0x30 : 0x18])
+    pushText((cleanPrintText(s.restaurant_name) || 'RESTAURANT POS') + '\n')
+    push([0x1B, 0x21, 0x00])
+    if (isNarrow) {
+      const ap = [s.address ? cleanPrintText(s.address) : '', s.phone ? 'Tel: ' + cleanPrintText(s.phone) : ''].filter(Boolean).join(' • ')
+      if (ap) pushText(ap + '\n')
+    } else {
+      if (s.address) pushText(cleanPrintText(s.address) + '\n')
+      if (s.phone) pushText('Tel: ' + cleanPrintText(s.phone) + '\n')
+    }
+    pushText(design === '3' ? dbl : dash)
+  }
 
   push([0x1B, 0x61, 0x00]) // Left
-  pushText(`Date: ${bill.created_at || new Date().toLocaleString()}\n`)
-  pushText(`Type: ${cleanPrintText(bill.order_type) || 'Dine-in'}\n`)
-  if (bill.table_name) pushText(`Table: ${cleanPrintText(bill.table_name)}\n`)
-  if (bill.waiter_name) pushText(`Waiter: ${cleanPrintText(bill.waiter_name)}\n`)
-  if (bill.guests > 1) pushText(`Guests: ${bill.guests}\n`)
-  pushText(dash)
+  if (isNarrow) {
+    pushText(padRow(`Bill #${pad(bill.bill_no)}`, dtStr))
+    const rightW = bill.waiter_name ? `Wtr: ${cleanPrintText(bill.waiter_name)}` : ''
+    pushText(padRow(typeTableStr, rightW))
+  } else {
+    pushText(padRow(`Bill #${pad(bill.bill_no)}`, dtStr))
+    pushText(padRow(typeTableStr, bill.waiter_name ? `Waiter: ${cleanPrintText(bill.waiter_name)}` : ''))
+  }
+  pushText(design === '3' ? solid : dash)
 
-  push([0x1B, 0x21, 0x08])
-  pushText(is58 ? 'Item            Qty       Amount\n' : 'Item                         Qty          Amount\n')
-  push([0x1B, 0x21, 0x00])
-  pushText(dash)
+  if (design === '3') {
+    for (const item of (bill.items || [])) {
+      const { name, variant } = splitItemVariant(item)
+      const cleanName = cleanPrintText(name) + (isNarrow && variant ? ` (${cleanPrintText(variant)})` : '')
+      const qty = Number(item.qty) || 0
+      const rate = Number(item.price) || 0
+      const amtStr = numFmt(qty * rate)
+      const dotsLen = Math.max(1, colWidth - cleanName.length - amtStr.length - 2)
+      pushText(`${cleanName.slice(0, colWidth - amtStr.length - 3)} ${'.'.repeat(dotsLen)} ${amtStr}\n`)
+      const subLine = (!isNarrow && variant ? `${cleanPrintText(variant)} | ` : '') + `${numFmt(qty)} x ${numFmt(rate)}`
+      pushText(`  ${subLine}\n`)
+    }
+    pushText(solid)
+  } else {
+    const wQty = isNarrow ? 5 : 4
+    const wRate = isNarrow ? 8 : (is58 ? 6 : 9)
+    const wAmt = isNarrow ? 10 : (is58 ? 7 : 10)
+    const wItem = colWidth - wQty - wRate - wAmt
+    push([0x1B, 0x21, 0x08])
+    pushText('Item'.padEnd(wItem) + 'Qty'.padStart(wQty) + 'Rate'.padStart(wRate) + 'Amount'.padStart(wAmt) + '\n')
+    push([0x1B, 0x21, 0x00])
+    pushText(solid)
 
-  for (const item of (bill.items || [])) {
-    const wName = is58 ? 16 : 26
-    const wAmt = is58 ? 12 : 18
-    const cleanName = cleanPrintText(item.name)
-    const nameLine = cleanName.slice(0, wName).padEnd(wName)
-    const qtyLine = String(item.qty).padStart(3)
-    const amtLine = String(Math.round(Number(item.qty) * Number(item.price))).padStart(wAmt)
-    pushText(nameLine + qtyLine + amtLine + '\n')
-    if (cleanName.length > wName) pushText(' ' + cleanName.slice(wName, wName * 2) + '\n')
-    if (item.note) {
-      const cleanNote = cleanPrintText(item.note)
-      if (cleanNote) {
-        cleanNote.split('\n').map((l) => l.trim()).filter(Boolean).forEach((line) => {
-          const raw = line.replace(/^[•\-\*\s]+/, '').trim()
-          if (raw) pushText('  * ' + raw + '\n')
-        })
+    for (const item of (bill.items || [])) {
+      const { name, variant } = splitItemVariant(item)
+      const cleanName = cleanPrintText(name) + (isNarrow && variant ? ` (${cleanPrintText(variant)})` : '')
+      const qty = Number(item.qty) || 0
+      const rate = Number(item.price) || 0
+      const firstLine = cleanName.slice(0, wItem).padEnd(wItem)
+      pushText(firstLine + numFmt(qty).padStart(wQty) + numFmt(rate).padStart(wRate) + numFmt(qty * rate).padStart(wAmt) + '\n')
+      for (let pos = wItem; pos < cleanName.length; pos += wItem) {
+        pushText(cleanName.slice(pos, pos + wItem) + '\n')
+      }
+      if (!isNarrow && variant) {
+        pushText('  ' + cleanPrintText(variant) + '\n')
       }
     }
+    pushText(dash)
   }
-  pushText(dash)
 
-  pushText(padRow('Subtotal:', rs(bill.subtotal)))
-  if (Number(bill.discount) > 0) pushText(padRow('Discount:', '-' + rs(bill.discount)))
-  if (Number(bill.tax) > 0) pushText(padRow('Tax:', rs(bill.tax)))
+  pushText(padRow(isNarrow ? 'Sub' : 'Subtotal', rs(bill.subtotal)))
+  if (Number(bill.discount) > 0) pushText(padRow(isNarrow ? 'Disc' : 'Discount', '- ' + rs(bill.discount)))
+  if (Number(bill.service_charge || bill.serviceCharge) > 0) pushText(padRow(isNarrow ? 'Svc' : 'Service charge', rs(bill.service_charge || bill.serviceCharge)))
+  if (Number(bill.tax) > 0) pushText(padRow('Tax', rs(bill.tax)))
 
-  push([0x1B, 0x21, 0x18])
-  pushText(padRow('TOTAL:', rs(bill.total)))
+  if (design === '2') pushText(dbl)
+  push([0x1B, 0x21, isFull ? 0x18 : 0x08])
+  pushText(padRow('TOTAL', rs(bill.total)))
   push([0x1B, 0x21, 0x00])
-  pushText(padRow('Payment:', cleanPrintText(bill.payment_method || 'Cash')))
-  if (bill.payment_method === 'Split' && (Number(bill.cash_amount) > 0 || Number(bill.online_amount) > 0)) {
-    pushText(padRow('  Cash / Online:', `${Number(bill.cash_amount || 0)} / ${Number(bill.online_amount || 0)}`))
-  }
-  pushText(dash)
+  if (design === '2') pushText(dbl)
 
-  push([0x1B, 0x61, 0x01])
-  pushText((cleanPrintText(s.footer) || 'Thank you! Visit again.') + '\n')
-  pushText('\n\n\n')
-  push([0x1D, 0x56, 0x41, 0x10])
+  const fLines = getFooterLines(s.footer)
+  if (fLines.length) {
+    if (design !== '2') pushText(design === '3' ? dbl : dash)
+    push([0x1B, 0x61, 0x01])
+    for (const line of fLines) pushText(cleanPrintText(line) + '\n')
+  }
+  push([0x1D, 0x56, 0x41, 0x02])
 
   return new Uint8Array(bytes)
 }
@@ -2454,56 +2582,72 @@ function generateEscPosKotBytes(kot, s) {
     for (const x of b) bytes.push(x)
   }
 
+  const design = String(s.receipt_design || '1')
+  const sz = String(s.receipt_size || 'medium').toLowerCase()
+  const isNarrow = sz === 'narrow'
+  const isFull = sz === 'full'
   const is58 = btPrinterWidth === '58'
-  const colWidth = is58 ? 32 : 48
+  const colWidth = isNarrow ? (is58 ? 42 : 64) : (is58 ? 32 : 48)
   const dash = '-'.repeat(colWidth) + '\n'
-  const title = kot.kot_title || (kot.kot_seq > 1 ? `KOT #${kot.kot_seq} (ADD-ON ITEMS)` : `KITCHEN ORDER (KOT #${kot.kot_seq || 1})`)
+  const dbl = '='.repeat(colWidth) + '\n'
+  const padRow = (label, val) => {
+    const l = String(label || '').slice(0, Math.max(8, colWidth - String(val || '').length - 1))
+    const v = String(val || '')
+    return l + ' '.repeat(Math.max(1, colWidth - l.length - v.length)) + v + '\n'
+  }
+  const seq = Number(kot.kot_seq) || 1
+  const title = kot.is_reprint ? `KOT #${seq} (REPRINT)` : seq > 1 ? `KOT #${seq} (ADD-ON)` : `KOT #${seq}`
+  const parsedTime = parseDateTimeParts(kot.time).time || parseDateTimeParts().time
+  const oType = kot.order_type || (kot.table_name && /^(Takeaway|Delivery)$/i.test(kot.table_name) ? kot.table_name : 'Dine-in')
+  const showTable = oType === 'Dine-in' && kot.table_name && kot.table_name !== 'Dine-in'
 
   push([0x1B, 0x40])
+  push([0x1B, 0x4D, isNarrow ? 0x01 : 0x00])
   push([0x1B, 0x61, 0x01])
-  push([0x1B, 0x21, 0x18])
-  pushText(title + '\n')
-  push([0x1B, 0x21, 0x00])
-  pushText((cleanPrintText(s.restaurant_name) || 'RESTAURANT POS') + '\n')
-  pushText(dash)
 
+  if (design === '2') {
+    pushText(dbl)
+    pushText((cleanPrintText(s.restaurant_name) || 'Restaurant POS') + '\n')
+    push([0x1B, 0x21, isFull ? 0x30 : 0x08])
+    pushText('KITCHEN ORDER\n')
+    push([0x1B, 0x21, 0x00])
+    pushText(title + '\n')
+    pushText(dbl)
+  } else {
+    pushText((cleanPrintText(s.restaurant_name) || 'Restaurant POS') + '\n')
+    push([0x1B, 0x21, isFull ? 0x30 : 0x18])
+    pushText((design === '3' ? 'KITCHEN ORDER\n' : '') + title + '\n')
+    push([0x1B, 0x21, 0x00])
+  }
+
+  pushText(`[${oType.toUpperCase()}]` + (showTable ? `  ${cleanPrintText(kot.table_name)}` : '') + '\n')
   push([0x1B, 0x61, 0x00])
-  push([0x1B, 0x21, 0x08])
-  if (kot.table_name) pushText(`TABLE: ${cleanPrintText(kot.table_name)}\n`)
-  if (kot.token_no) pushText(`TOKEN: #${kot.token_no}\n`)
-  if (kot.waiter_name) pushText(`WAITER: ${cleanPrintText(kot.waiter_name)}\n`)
-  push([0x1B, 0x21, 0x00])
-  pushText(`TIME: ${new Date().toLocaleTimeString()}\n`)
-  pushText(dash)
+  pushText(design === '3' ? dbl : dash)
 
-  push([0x1B, 0x21, 0x08])
-  pushText(is58 ? 'Item                         Qty\n' : 'Item                                         Qty\n')
-  push([0x1B, 0x21, 0x00])
-  pushText(dash)
+  const billLabel = kot.token_no ? `Bill #${pad(kot.token_no)}` : ''
+  pushText(padRow(billLabel, parsedTime))
+  if (kot.waiter_name) pushText(`${isNarrow ? 'Wtr' : 'Waiter'}: ${cleanPrintText(kot.waiter_name)}\n`)
+  pushText(design === '3' ? dbl : dash)
 
   for (const item of (kot.items || [])) {
-    const wName = is58 ? 25 : 39
+    const { name, variant } = splitItemVariant(item)
+    const displayName = variant ? `${name} (${variant})` : name
     const prefix = item.is_addon ? '[ADD] ' : ''
-    const cleanName = prefix + cleanPrintText(item.name)
-    const nameLine = cleanName.slice(0, wName).padEnd(wName)
-    const qtyLine = ('x ' + item.qty).padStart(is58 ? 7 : 9)
-    push([0x1B, 0x21, 0x08])
-    pushText(nameLine + qtyLine + '\n')
+    push([0x1B, 0x21, isFull ? 0x18 : 0x08])
+    pushText(`${numFmt(item.qty)}x ${prefix}${cleanPrintText(displayName)}\n`)
     push([0x1B, 0x21, 0x00])
-    if (cleanName.length > wName) pushText(' ' + cleanName.slice(wName, wName * 2) + '\n')
-    if (item.note) {
-      const cleanNote = cleanPrintText(item.note)
-      if (cleanNote) {
-        cleanNote.split('\n').map((l) => l.trim()).filter(Boolean).forEach((line) => {
-          const raw = line.replace(/^[•\-\*\s]+/, '').trim()
-          if (raw) pushText('  * ' + raw + '\n')
-        })
+    const notes = parseNoteLines(item.notes || item.note)
+    if (notes.length) {
+      const notePre = design === '2' ? '  > ' : design === '3' ? '  — ' : '  - '
+      if (isNarrow) {
+        pushText(notePre + notes.map(cleanPrintText).join(', ') + '\n')
+      } else {
+        for (const n of notes) pushText(notePre + cleanPrintText(n) + '\n')
       }
     }
   }
 
-  pushText(dash + '\n\n\n')
-  push([0x1D, 0x56, 0x41, 0x10])
+  push([0x1D, 0x56, 0x41, 0x02])
   return new Uint8Array(bytes)
 }
 
@@ -2628,7 +2772,7 @@ function saveActiveOrdersStore() {
   localStorage.setItem('restopos_active_orders', JSON.stringify(activeOrders))
 }
 let lastBillId = null
-let curOrderNo = Math.floor(100 + Math.random() * 900)
+let curOrderNo = 0
 let billCart = []
 let billCat = 'all'
 let billSearch = ''
@@ -2648,7 +2792,7 @@ let billKotSeq = 0
 let billSubmitting = false
 let billHeldTables = {}
 let waitersList = []
-let settingsCache = { restaurant_name: 'Restaurant POS', address: '', phone: '', tax_percent: 0, footer: 'Thank you! Visit again.' }
+let settingsCache = { restaurant_name: 'Restaurant POS', address: '', phone: '', tax_percent: 0, footer: 'Thank you for dining with us!\nPlease visit again.', receipt_design: '1', receipt_size: 'medium' }
 let billToast = ''
 let bootLoaded = false
 let bootRefreshing = false
@@ -2739,10 +2883,13 @@ function printThermalHtml(html) {
     iframe = document.createElement('iframe')
     iframe.id = 'pos-print-frame'
     iframe.style.position = 'fixed'
-    iframe.style.right = '0'
-    iframe.style.bottom = '0'
-    iframe.style.width = '0'
-    iframe.style.height = '0'
+    iframe.style.left = '0'
+    iframe.style.top = '0'
+    iframe.style.width = btPrinterWidth === '58' ? '58mm' : '80mm'
+    iframe.style.height = '297mm'
+    iframe.style.opacity = '0'
+    iframe.style.pointerEvents = 'none'
+    iframe.style.zIndex = '-1'
     iframe.style.border = '0'
     document.body.appendChild(iframe)
   }
@@ -2760,142 +2907,227 @@ function printThermalHtml(html) {
   }, 250)
 }
 
-function formatBulletsHtml(text) {
-  if (!text) return ''
-  const clean = text.replace(/[\u{1F600}-\u{1F64F}\u{1F300}-\u{1F5FF}\u{1F680}-\u{1F6FF}\u{1F1E0}-\u{1F1FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}\u{FE00}-\u{FE0F}\u{1F900}-\u{1F9FF}\u{1FA70}-\u{1FAFF}]/gu, '').trim()
-  if (!clean) return ''
-  const lines = clean.split('\n').map((l) => l.trim()).filter(Boolean)
-  return lines.map((line) => {
-    const raw = line.replace(/^[•\-\*\s]+/, '').trim()
-    return `<div style="font-size:11.5px;color:#000;font-weight:700;margin-top:1px;padding-left:4px">&bull; ${esc(raw)}</div>`
-  }).join('')
+const ONLINE_SIZE_CONFIG = {
+  narrow: {
+    basePx: 10, lineHeight: 1.15, padX: '2mm', padTop: '2mm',
+    shopPx: 14, subPx: 9.5, metaPx: 9.5, thPx: 9.5, itemPx: 10, varPx: 9,
+    grandPx: 13, footPx: 9.5, kotHeadPx: 14, kotTablePx: 16, kotQtyPx: 13, kotItemPx: 11, kotNotePx: 9.5,
+    ruleGap: '2.5px', rowPad: '1.5px',
+    mergeAddressPhone: true, mergeMetaRow: true, variantInline: true, joinKotNotes: true,
+    labels: { sub: 'Sub', disc: 'Disc', svc: 'Svc', tax: 'Tax', total: 'TOTAL', waiter: 'Wtr' }
+  },
+  medium: {
+    basePx: 12, lineHeight: 1.25, padX: '4mm', padTop: '3mm',
+    shopPx: 19, subPx: 11, metaPx: 11.5, thPx: 11, itemPx: 12, varPx: 10.5,
+    grandPx: 17, footPx: 11, kotHeadPx: 19, kotTablePx: 24, kotQtyPx: 17, kotItemPx: 14, kotNotePx: 11.5,
+    ruleGap: '5px', rowPad: '3px',
+    mergeAddressPhone: false, mergeMetaRow: false, variantInline: false, joinKotNotes: false,
+    labels: { sub: 'Subtotal', disc: 'Discount', svc: 'Service charge', tax: 'Tax', total: 'TOTAL', waiter: 'Waiter' }
+  },
+  full: {
+    basePx: 13, lineHeight: 1.35, padX: '4mm', padTop: '4mm',
+    shopPx: 22, subPx: 12, metaPx: 12.5, thPx: 12, itemPx: 13.5, varPx: 11.5,
+    grandPx: 19, footPx: 12, kotHeadPx: 21, kotTablePx: 26, kotQtyPx: 20, kotItemPx: 16, kotNotePx: 12.5,
+    ruleGap: '7px', rowPad: '4px',
+    mergeAddressPhone: false, mergeMetaRow: false, variantInline: false, joinKotNotes: false,
+    labels: { sub: 'Subtotal', disc: 'Discount', svc: 'Service charge', tax: 'Tax', total: 'TOTAL', waiter: 'Waiter' }
+  }
+}
+
+function buildOnlineSharedCss(sz, design, widthMm) {
+  const c = ONLINE_SIZE_CONFIG[sz]
+  const fontFam = design === '3' ? 'Georgia,"Times New Roman",serif' : 'Arial,Helvetica,sans-serif'
+  const bodyW = widthMm === '58mm' ? '48mm' : '68mm'
+  return `
+    .rcp{width:100%;max-width:${bodyW};margin:0;background:#fff;padding:${c.padTop} 1mm 0;font-family:${fontFam};font-size:${c.basePx}px;line-height:${c.lineHeight};color:#000;font-weight:500;font-variant-numeric:tabular-nums;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+    .rcp *{box-sizing:border-box;color:#000}
+    .rcp .c{text-align:center}.rcp .row{display:flex;justify-content:space-between;gap:6px;align-items:baseline}
+    .rcp .name{font-size:${c.shopPx}px;font-weight:${design === '1' ? 800 : 700};line-height:1.1;${design === '2' ? 'letter-spacing:1px;text-transform:uppercase;' : ''}}
+    .rcp .sub{font-size:${c.subPx}px;color:#000;font-weight:600}
+    .rcp .rule{border:0;border-top:1px dashed #000;margin:${c.ruleGap} 0}
+    .rcp .rule.solid{border-top:2px solid #000}
+    .rcp .dbl{border:0;border-top:3px double #000;margin:${c.ruleGap} 0}
+    .rcp .thin{border:0;border-top:1px solid #000;margin:${c.ruleGap} 0}
+    .rcp .meta{font-size:${c.metaPx}px;line-height:${c.lineHeight}}
+    .rcp .meta .row{padding:.5px 0}.rcp .k{font-weight:600}
+    .rcp table.items{width:100%;border-collapse:collapse;table-layout:fixed}
+    .rcp table.items th{font-size:${c.thPx}px;font-weight:700;text-align:left;padding:2px 0 3px;border-bottom:1px solid #000}
+    .rcp table.items td{padding:${c.rowPad} 0;vertical-align:top;word-break:break-word}
+    .rcp table.items .n{text-align:right;white-space:nowrap}
+    .rcp table.items .q{width:13%}.rcp table.items .p{width:20%}.rcp table.items .a{width:23%}
+    .rcp table.items .nm{font-weight:700;font-size:${c.itemPx}px}
+    .rcp table.items .var{font-size:${c.varPx}px;color:#000;font-weight:600;line-height:1.1}
+    .rcp .tot .row{padding:.5px 0;font-size:${c.itemPx}px}
+    .rcp .grand{font-size:${c.grandPx}px;font-weight:800;border-top:2px solid #000;border-bottom:2px solid #000;padding:3px 0;margin:${c.ruleGap} 0 3px;display:flex;justify-content:space-between}
+    .rcp .foot{font-size:${c.footPx}px;font-weight:${design === '1' ? 700 : design === '2' ? 600 : 400};text-align:center;margin-top:3px;${design === '3' ? 'font-style:italic;' : ''}}
+    .rcp .kot-head{font-size:${c.kotHeadPx}px;font-weight:700;line-height:1.1;margin:1px 0 3px}
+    .rcp .tag{display:inline-block;border:1.5px solid #000;padding:0 7px;font-weight:600;font-size:${c.subPx}px}
+    .rcp .table-box{font-size:${c.kotTablePx}px;font-weight:700;line-height:1.1;margin:3px 0 1px}
+    .rcp .kitem{display:flex;gap:6px;padding:${c.rowPad} 0;border-bottom:1px dotted #000}.rcp .kitem:last-child{border-bottom:0;padding-bottom:0}
+    .rcp .kitem .qty{font-size:${c.kotQtyPx}px;font-weight:700;min-width:26px;line-height:1.1;white-space:nowrap}
+    .rcp .kitem .nm{font-size:${c.kotItemPx}px;font-weight:600;line-height:1.15}
+    .rcp .note{font-size:${c.kotNotePx}px;line-height:1.2}
+    .rcp .band{background:#000;color:#fff;text-align:center;padding:5px 4px 4px;margin:0 0 ${c.ruleGap}}
+    .rcp .band,.rcp .band *{color:#fff !important}
+    .rcp .band .s{font-size:${c.subPx}px;font-weight:600}
+    .rcp .info{display:grid;grid-template-columns:1fr 1fr;border:1.5px solid #000;font-size:${c.metaPx}px;margin-bottom:${c.ruleGap}}
+    .rcp .info>div{padding:2px 5px}.rcp .info>div:nth-child(odd){border-right:1px solid #000}.rcp .info>div:nth-child(n+3){border-top:1px solid #000}
+    .rcp .info>div:last-child:nth-child(odd){grid-column:1/-1;border-right:0}
+    .rcp .info b{display:block;font-size:${Math.max(8, c.subPx - 1.5)}px;font-weight:700;color:#000;text-transform:uppercase;letter-spacing:.3px}
+    .rcp.d2 table.items th{background:#000;color:#fff !important;padding:2px 3px}
+    .rcp.d2 table.items td{padding:${c.rowPad} 3px;border-bottom:1px dotted #000}
+    .rcp .totbar{background:#000;color:#fff;display:flex;justify-content:space-between;padding:4px 6px;font-size:${c.grandPx}px;font-weight:700;margin:${c.ruleGap} 0 3px}
+    .rcp .totbar,.rcp .totbar *{color:#fff !important}
+    .rcp .tbl{border:2px solid #000;text-align:center;font-size:${c.kotTablePx - 2}px;font-weight:700;line-height:1.15;margin:0 0 ${c.ruleGap};padding:2px 0}
+    .rcp.d2 .kitem .qty{border:1.5px solid #000;padding:0 4px;font-size:${Math.max(12, c.kotQtyPx - 2)}px;text-align:center}
+    .rcp .ln{display:flex;align-items:baseline;gap:3px;font-weight:700;font-size:${c.itemPx}px}
+    .rcp .ln .d{flex:1;border-bottom:1px dotted #000;transform:translateY(-2px)}
+    .rcp .sm{font-size:${c.varPx}px;color:#333;margin:0 0 3px}.rcp .eitem{padding-top:2px}
+    .rcp .frame{border:3px double #000;padding:3px 6px;font-size:${c.grandPx}px;font-weight:700;display:flex;justify-content:space-between;margin:${c.ruleGap} 0 3px}
+    .rcp .k-title{font-size:${c.kotHeadPx - 1}px;font-weight:700;letter-spacing:1px;line-height:1.1}
+    .rcp .k-type{font-size:${c.kotHeadPx}px;font-weight:700;line-height:1.15;margin:3px 0}
+    .rcp.d3 .kitem .nm{font-weight:700}
+    .rcp.d3 .note{font-style:italic}
+  `
+}
+
+function renderOnlineShopHeaderRows(s, c) {
+  if (c.mergeAddressPhone) {
+    const parts = [s.address ? esc(s.address) : '', s.phone ? `Tel: ${esc(s.phone)}` : ''].filter(Boolean)
+    return parts.length ? `<div class="sub">${parts.join(' &bull; ')}</div>` : ''
+  }
+  return `${s.address ? `<div class="sub">${esc(s.address)}</div>` : ''}${s.phone ? `<div class="sub">Tel: ${esc(s.phone)}</div>` : ''}`
+}
+
+function renderOnlineSummaryRows(bill, c) {
+  const L = c.labels
+  const disc = Number(bill.discount) || 0
+  const svc = Number(bill.service_charge || bill.serviceCharge) || 0
+  const tax = Number(bill.tax) || 0
+  return `<div class="row"><span>${L.sub}</span><span>${rs(bill.subtotal)}</span></div>` +
+    (disc > 0 ? `<div class="row"><span>${L.disc}</span><span>- ${rs(disc)}</span></div>` : '') +
+    (svc > 0 ? `<div class="row"><span>${L.svc}</span><span>${rs(svc)}</span></div>` : '') +
+    (tax > 0 ? `<div class="row"><span>${L.tax}</span><span>${rs(tax)}</span></div>` : '')
+}
+
+function renderOnlineFooterHtml(s) {
+  const f = getFooterLines(s.footer)
+  return f.length ? `<div class="foot">${f.map((l) => `<div>${esc(l)}</div>`).join('')}</div>` : ''
+}
+
+function renderOnlineKotNotes(notes, c, prefix) {
+  if (!notes.length) return ''
+  if (c.joinKotNotes) return `<div class="note">${prefix}${notes.map(esc).join(', ')}</div>`
+  return notes.map((n) => `<div class="note">${prefix}${esc(n)}</div>`).join('')
+}
+
+function renderOnlineBillInner(bill, s, widthMm) {
+  const design = String(s.receipt_design || '1') === '2' ? '2' : String(s.receipt_design || '1') === '3' ? '3' : '1'
+  const szRaw = String(s.receipt_size || 'medium').toLowerCase()
+  const sz = szRaw === 'narrow' || szRaw === 'full' ? szRaw : 'medium'
+  const c = ONLINE_SIZE_CONFIG[sz]
+  const shopName = s.restaurant_name || 'Restaurant POS'
+  const oType = bill.order_type || 'Dine-in'
+  const dine = oType === 'Dine-in' && bill.table_name
+  const { date, time } = parseDateTimeParts(bill.created_at)
+  const dtStr = [date, time].filter(Boolean).join(', ')
+  const items = bill.items || []
+  let body = ''
+
+  if (design === '3') {
+    const rows = items.map((i) => {
+      const { name, variant } = splitItemVariant(i)
+      const q = Number(i.qty) || 0, p = Number(i.price) || 0
+      const nameHtml = c.variantInline && variant ? `${esc(name)} (${esc(variant)})` : esc(name)
+      const subLine = !c.variantInline && variant ? `${esc(variant)} &nbsp;|&nbsp; ` : ''
+      return `<div class="eitem"><div class="ln"><span>${nameHtml}</span><span class="d"></span><span>${numFmt(q * p)}</span></div><div class="sm">${subLine}${numFmt(q)} x ${numFmt(p)}</div></div>`
+    }).join('')
+    body = `<div class="c"><div class="name">${esc(shopName)}</div>${renderOnlineShopHeaderRows(s, c)}</div><hr class="dbl">
+    <div class="meta c"><b>Bill #${pad(bill.bill_no)}</b> &nbsp;|&nbsp; ${esc(dtStr)}<br>${esc(oType)}${dine ? ' &middot; ' + esc(bill.table_name) : ''}${bill.waiter_name ? ` &middot; ${c.labels.waiter}: ${esc(bill.waiter_name)}` : ''}</div><hr class="thin">
+    ${rows}<hr class="thin"><div class="tot">${renderOnlineSummaryRows(bill, c)}</div><div class="frame"><span>${c.labels.total}</span><span>${rs(bill.total)}</span></div>${renderOnlineFooterHtml(s)}`
+  } else {
+    const rows = items.map((i) => {
+      const { name, variant } = splitItemVariant(i)
+      const q = Number(i.qty) || 0, p = Number(i.price) || 0
+      const nameHtml = c.variantInline && variant ? `${esc(name)} (${esc(variant)})` : esc(name)
+      const varHtml = !c.variantInline && variant ? `<div class="var">${esc(variant)}</div>` : ''
+      return `<tr><td><div class="nm">${nameHtml}</div>${varHtml}</td><td class="n q">${numFmt(q)}</td><td class="n p">${numFmt(p)}</td><td class="n a">${numFmt(q * p)}</td></tr>`
+    }).join('')
+    if (design === '2') {
+      const headerSub = c.mergeAddressPhone
+        ? `<div class="s">${[s.address ? esc(s.address) : '', s.phone ? `Tel: ${esc(s.phone)}` : ''].filter(Boolean).join(' &bull; ')}</div>`
+        : `${s.address ? `<div class="s">${esc(s.address)}</div>` : ''}${s.phone ? `<div class="s">Tel: ${esc(s.phone)}</div>` : ''}`
+      body = `<div class="band"><div class="name">${esc(shopName)}</div>${headerSub}</div>
+      <div class="info"><div><b>Bill #</b>${pad(bill.bill_no)}</div><div><b>Date / Time</b>${esc(dtStr)}</div><div><b>Order type</b>${esc(oType)}${dine ? ' | ' + esc(bill.table_name) : ''}</div>${bill.waiter_name ? `<div><b>${c.labels.waiter}</b>${esc(bill.waiter_name)}</div>` : ''}</div>
+      <table class="items"><thead><tr><th>Item</th><th class="n q">Qty</th><th class="n p">Rate</th><th class="n a">Amount</th></tr></thead><tbody>${rows}</tbody></table>
+      <div class="tot">${renderOnlineSummaryRows(bill, c)}</div><div class="totbar"><span>${c.labels.total}</span><span>${rs(bill.total)}</span></div>${renderOnlineFooterHtml(s)}`
+    } else {
+      const metaHtml = c.mergeMetaRow
+        ? `<div class="row"><span class="k">Bill #${pad(bill.bill_no)}</span><span>${esc(dtStr)}</span></div><div class="row"><span>${esc(oType)}${dine ? ' | ' + esc(bill.table_name) : ''}${bill.waiter_name ? ' | ' + esc(bill.waiter_name) : ''}</span></div>`
+        : `<div class="row"><span class="k">Bill #${pad(bill.bill_no)}</span><span>${esc(dtStr)}</span></div><div class="row"><span>${esc(oType)}${dine ? ' | ' + esc(bill.table_name) : ''}</span>${bill.waiter_name ? `<span>${c.labels.waiter}: ${esc(bill.waiter_name)}</span>` : ''}</div>`
+      body = `<div class="c"><div class="name">${esc(shopName)}</div>${renderOnlineShopHeaderRows(s, c)}</div><hr class="rule">
+      <div class="meta">${metaHtml}</div><hr class="rule">
+      <table class="items"><thead><tr><th>Item</th><th class="n q">Qty</th><th class="n p">Rate</th><th class="n a">Amount</th></tr></thead><tbody>${rows}</tbody></table><hr class="rule">
+      <div class="tot">${renderOnlineSummaryRows(bill, c)}</div><div class="grand"><span>${c.labels.total}</span><span>${rs(bill.total)}</span></div>${renderOnlineFooterHtml(s)}`
+    }
+  }
+  return { css: buildOnlineSharedCss(sz, design, widthMm || (btPrinterWidth === '58' ? '58mm' : '80mm')), body, design, size: sz }
+}
+
+function renderOnlineKotInner(items, info, s, widthMm) {
+  const design = String(s.receipt_design || '1') === '2' ? '2' : String(s.receipt_design || '1') === '3' ? '3' : '1'
+  const szRaw = String(s.receipt_size || 'medium').toLowerCase()
+  const sz = szRaw === 'narrow' || szRaw === 'full' ? szRaw : 'medium'
+  const c = ONLINE_SIZE_CONFIG[sz]
+  const shopName = s.restaurant_name || 'Restaurant POS'
+  const seq = Number(info.kot_seq) || 1
+  const kotLabel = info.is_reprint ? `KOT #${seq} (REPRINT)` : seq > 1 ? `KOT #${seq} (ADD-ON)` : `KOT #${seq}`
+  const timeStr = parseDateTimeParts(info.time).time || parseDateTimeParts().time
+  const oType = info.order_type || (info.table_name && /^(Takeaway|Delivery)$/i.test(info.table_name) ? info.table_name : 'Dine-in')
+  const dine = oType === 'Dine-in' && info.table_name && info.table_name !== 'Dine-in'
+  let body = ''
+
+  if (design === '3') {
+    const kRows = (items || []).map((i) => {
+      const { name, variant } = splitItemVariant(i)
+      const nm = `${i.is_addon ? '[ADD] ' : ''}${esc(name)}${variant ? ` (${esc(variant)})` : ''}`
+      return `<div class="kitem"><div class="qty">${numFmt(i.qty)} &times;</div><div style="flex:1;min-width:0"><div class="nm">${nm}</div>${renderOnlineKotNotes(parseNoteLines(i.notes || i.note), c, '&mdash; ')}</div></div>`
+    }).join('')
+    body = `<div class="c"><div class="sub">${esc(shopName)}</div><div class="k-title">KITCHEN ORDER</div><div class="sub">${kotLabel}</div>
+    <div class="k-type">${esc(oType.toUpperCase())}${dine ? ' &middot; ' + esc(String(info.table_name).toUpperCase()) : ''}</div>
+    <div class="meta">${info.token_no ? `Bill #${pad(info.token_no)} &middot; ` : ''}${esc(timeStr)}${info.waiter_name ? ' &middot; ' + esc(info.waiter_name) : ''}</div></div><hr class="dbl">${kRows}`
+  } else if (design === '2') {
+    const kRows = (items || []).map((i) => {
+      const { name, variant } = splitItemVariant(i)
+      const nm = `${i.is_addon ? '[ADD] ' : ''}${esc(name)}${variant ? ` (${esc(variant)})` : ''}`
+      return `<div class="kitem"><div class="qty">${numFmt(i.qty)}x</div><div style="flex:1;min-width:0"><div class="nm">${nm}</div>${renderOnlineKotNotes(parseNoteLines(i.notes || i.note), c, '&rsaquo; ')}</div></div>`
+    }).join('')
+    body = `<div class="band"><div class="s">${esc(shopName)}</div><div class="name">Kitchen Order</div><div class="s">${kotLabel}</div></div>
+    ${dine ? `<div class="tbl">${esc(String(info.table_name).toUpperCase())}</div>` : ''}
+    <div class="info"><div><b>Bill #</b>${info.token_no ? pad(info.token_no) : '-'}</div><div><b>Time</b>${esc(timeStr)}</div><div><b>Order type</b>${esc(oType)}</div>${info.waiter_name ? `<div><b>${c.labels.waiter}</b>${esc(info.waiter_name)}</div>` : ''}</div>${kRows}`
+  } else {
+    const kRows = (items || []).map((i) => {
+      const { name, variant } = splitItemVariant(i)
+      const nm = `${i.is_addon ? '[ADD] ' : ''}${esc(name)}${variant ? ` (${esc(variant)})` : ''}`
+      return `<div class="kitem"><div class="qty">${numFmt(i.qty)}x</div><div style="flex:1;min-width:0"><div class="nm">${nm}</div>${renderOnlineKotNotes(parseNoteLines(i.notes || i.note), c, '- ')}</div></div>`
+    }).join('')
+    body = `<div class="c"><div class="sub">${esc(shopName)}</div><div class="kot-head">${kotLabel}</div><span class="tag">${esc(oType.toUpperCase())}</span>${dine ? `<div class="table-box">${esc(info.table_name)}</div>` : ''}</div>
+    <div class="meta" style="margin-top:3px"><div class="row"><span class="k">${info.token_no ? `Bill #${pad(info.token_no)}` : ''}</span><span>${esc(timeStr)}</span></div>${info.waiter_name ? `<div class="row"><span class="k">${c.labels.waiter}</span><span>${esc(info.waiter_name)}</span></div>` : ''}</div>
+    <hr class="rule solid">${kRows}`
+  }
+  return { css: buildOnlineSharedCss(sz, design, widthMm || (btPrinterWidth === '58' ? '58mm' : '80mm')), body, design, size: sz }
 }
 
 function buildOnlineReceiptHtml(bill, s) {
-  const shopName = s.restaurant_name || 'Restaurant POS'
-  const is58 = btPrinterWidth === '58'
-  const pageW = is58 ? '58mm' : '80mm'
-  const bodyW = is58 ? '48mm' : '68mm'
-  const rows = (bill.items || []).map((i) => `
-    <tr>
-      <td style="width:62%;word-break:break-word">
-        <div style="font-weight:800;font-size:13px">${esc(i.name)}</div>
-        <div style="font-size:11.5px;font-weight:700">${i.qty} &times; ${rs(i.price)}</div>
-        ${formatBulletsHtml(i.note)}
-      </td>
-      <td style="width:38%;text-align:right;font-weight:800;font-size:13px">${rs(i.qty * i.price)}</td>
-    </tr>
-  `).join('')
-
-  return `<!doctype html><html><head><meta charset="utf-8"><style>
-@page { size: ${pageW} auto; margin: 0 !important; }
-* { box-sizing: border-box; margin: 0; padding: 0; }
-body {
-  width: ${bodyW}; max-width: ${bodyW}; margin: 0 auto; padding: 0 1mm 2mm;
-  font-family: Arial, Helvetica, sans-serif; font-size: 12.5px; line-height: 1.35;
-  color: #000; font-weight: 700; -webkit-print-color-adjust: exact;
-}
-.header { text-align: center; margin-bottom: 3px; }
-.shop-name { font-size: 18px; font-weight: 900; text-transform: uppercase; margin: 0 0 2px; }
-.shop-meta { font-size: 12px; margin-top: 1px; }
-.bill-badge { text-align: center; font-size: 16px; font-weight: 900; margin: 3px 0; }
-hr { border: 0; border-top: 1.5px dashed #000; margin: 4px 0; }
-.meta-box { font-size: 12px; line-height: 1.4; }
-.meta-row { display: flex; justify-content: space-between; align-items: baseline; }
-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
-th { font-size: 12px; font-weight: 800; text-transform: uppercase; border-bottom: 1.5px solid #000; padding-bottom: 2px; }
-td { vertical-align: top; padding: 3px 0; }
-.totals-table td { padding: 2px 0; font-size: 12.5px; }
-.total-row td { border-top: 2px solid #000; border-bottom: 2px solid #000; font-size: 16px; font-weight: 900; padding: 4px 0; }
-.footer { text-align: center; font-size: 12px; font-weight: 800; margin-top: 5px; }
-</style></head><body>
-<div class="header">
-  <div class="shop-name">${esc(shopName)}</div>
-  ${s.address ? `<div class="shop-meta">${esc(s.address)}</div>` : ''}
-  ${s.phone ? `<div class="shop-meta">Tel: ${esc(s.phone)}</div>` : ''}
-</div>
-<hr>
-<div class="bill-badge">Bill #: ${pad(bill.bill_no)}</div>
-<hr>
-<div class="meta-box">
-  <div class="meta-row"><span>Date:</span><b>${esc(bill.created_at)}</b></div>
-  <div class="meta-row"><span>Order Type:</span><b>${esc(bill.order_type)}</b></div>
-  ${bill.table_name ? `<div class="meta-row"><span>Table:</span><b>${esc(bill.table_name)}</b></div>` : ''}
-  ${bill.waiter_name ? `<div class="meta-row"><span>Waiter:</span><b>${esc(bill.waiter_name)}</b></div>` : ''}
-  ${bill.guests > 1 ? `<div class="meta-row"><span>Guests:</span><b>${esc(bill.guests)}</b></div>` : ''}
-</div>
-<hr>
-<table>
-  <thead><tr><th align="left" style="width:62%">Item</th><th align="right" style="width:38%">Amount</th></tr></thead>
-  <tbody>${rows}</tbody>
-</table>
-<hr>
-<table class="totals-table">
-  <tr><td style="width:55%">Subtotal</td><td style="width:45%;text-align:right"><b>${rs(bill.subtotal)}</b></td></tr>
-  ${bill.discount > 0 ? `<tr><td>Discount</td><td style="text-align:right"><b>- ${rs(bill.discount)}</b></td></tr>` : ''}
-  ${bill.tax > 0 ? `<tr><td>Tax</td><td style="text-align:right"><b>${rs(bill.tax)}</b></td></tr>` : ''}
-  <tr class="total-row"><td>TOTAL</td><td style="text-align:right">${rs(bill.total)}</td></tr>
-  <tr><td>Payment</td><td style="text-align:right"><b>${esc(bill.payment_method || 'Cash')}</b></td></tr>
-</table>
-<hr>
-<div class="footer">${esc(s.footer || 'Thank you! Visit again.')}</div>
-</body></html>`
+  const pageW = btPrinterWidth === '58' ? '58mm' : '80mm'
+  const inner = renderOnlineBillInner(bill, s || {}, pageW)
+  return `<!doctype html><html><head><meta charset="utf-8"><style>@page{size:${pageW} auto;margin:0 !important}*{box-sizing:border-box;margin:0;padding:0}html,body{margin:0 !important;padding:0 !important;width:100% !important;background:#fff !important}${inner.css}</style></head><body><div class="rcp d${inner.design}">${inner.body}</div></body></html>`
 }
 
 function buildOnlineKotHtml(items, info, s) {
-  const shopName = s.restaurant_name || 'Restaurant POS'
-  const is58 = btPrinterWidth === '58'
-  const pageW = is58 ? '58mm' : '80mm'
-  const bodyW = is58 ? '48mm' : '68mm'
-  const title = info.kot_title || (info.kot_seq > 1 ? `KOT #${info.kot_seq} (ADD-ON ITEMS)` : `KITCHEN ORDER (KOT #${info.kot_seq || 1})`)
-  const rows = items.map((i) => `
-    <tr>
-      <td style="width:75%;word-break:break-word">
-        <div style="font-size:13.5px;font-weight:800">${i.is_addon ? '[ADD] ' : ''}${esc(i.name)}</div>
-        ${formatBulletsHtml(i.note)}
-      </td>
-      <td style="width:25%;text-align:right;font-size:15px;font-weight:900">&times; ${i.qty}</td>
-    </tr>
-  `).join('')
-
-  return `<!doctype html><html><head><meta charset="utf-8"><style>
-@page { size: ${pageW} auto; margin: 0 !important; }
-* { box-sizing: border-box; margin: 0; padding: 0; }
-body {
-  width: ${bodyW}; max-width: ${bodyW}; margin: 0 auto; padding: 0 1mm 2mm;
-  font-family: Arial, Helvetica, sans-serif; font-size: 13px; line-height: 1.35;
-  color: #000; font-weight: 700; -webkit-print-color-adjust: exact;
-}
-.header { text-align: center; margin-bottom: 4px; }
-.kot-badge { font-size: 15px; font-weight: 900; letter-spacing: 0.5px; border: 1.5px dashed #000; padding: 4px; margin-bottom: 4px; }
-.shop-name { font-size: 13px; font-weight: 800; text-transform: uppercase; }
-hr { border: 0; border-top: 1.5px dashed #000; margin: 4px 0; }
-.meta-box { font-size: 12px; line-height: 1.45; }
-.meta-row { display: flex; justify-content: space-between; align-items: baseline; }
-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
-th { font-size: 12px; font-weight: 800; text-transform: uppercase; border-bottom: 1.5px solid #000; padding-bottom: 3px; }
-td { vertical-align: top; padding: 3px 0; }
-.footer { text-align: center; font-size: 11.5px; font-weight: 800; margin-top: 6px; }
-</style></head><body>
-<div class="header">
-  <div class="kot-badge">${esc(title)}</div>
-  <div class="shop-name">${esc(shopName)}</div>
-</div>
-<hr>
-<div class="meta-box">
-  <div class="meta-row"><span>Table:</span><b style="font-size:16px">${esc(info.table_name || 'Dine-in')}</b></div>
-  ${info.token_no ? `<div class="meta-row"><span>Token:</span><b>#${esc(info.token_no)}</b></div>` : ''}
-  ${info.waiter_name ? `<div class="meta-row"><span>Waiter:</span><b>${esc(info.waiter_name)}</b></div>` : ''}
-  <div class="meta-row"><span>Time:</span><b>${new Date().toLocaleTimeString()}</b></div>
-</div>
-<hr>
-<table>
-  <thead><tr><th align="left" style="width:75%">Item</th><th align="right" style="width:25%">Qty</th></tr></thead>
-  <tbody>${rows}</tbody>
-</table>
-<hr>
-<div class="footer">Please prepare order promptly</div>
-</body></html>`
+  const pageW = btPrinterWidth === '58' ? '58mm' : '80mm'
+  const inner = renderOnlineKotInner(items, info || {}, s || {}, pageW)
+  return `<!doctype html><html><head><meta charset="utf-8"><style>@page{size:${pageW} auto;margin:0 !important}*{box-sizing:border-box;margin:0;padding:0}html,body{margin:0 !important;padding:0 !important;width:100% !important;background:#fff !important}${inner.css}</style></head><body><div class="rcp d${inner.design}">${inner.body}</div></body></html>`
 }
 
 async function loadBillingData() {
@@ -2914,6 +3146,10 @@ async function loadBillingData() {
   }
   if (actRes && actRes.ok && Array.isArray(actRes.active_orders)) {
     activeOrders = actRes.active_orders
+    if (actRes.max_bill_no) noteKnownBillNo(actRes.max_bill_no)
+    for (const ao of activeOrders) {
+      if (ao && ao.token_no) noteKnownBillNo(ao.token_no)
+    }
     saveActiveOrdersStore()
     rebuildHeldTablesMap()
   }
@@ -3807,28 +4043,134 @@ async function viewSettings() {
   drawSettings()
 }
 
+let settingsPreviewType = 'Dine-in'
+
+function buildSamplePreviewHtml(sObj, previewType) {
+  const sampleItems = [
+    { name: 'Beef Paye (Half)', qty: 1, price: 400, note: 'Less spicy' },
+    { name: 'Chany (Full)', qty: 2, price: 200, note: '' },
+    { name: 'Chicken Shawarma', qty: 2, price: 200, note: 'Extra Spicy\nExtra Sauce / Raita\nCrispy' },
+    { name: '7up (Regular)', qty: 3, price: 70, note: '' }
+  ]
+  const sampleOrder = {
+    bill_no: 839,
+    created_at: new Date(),
+    order_type: previewType || 'Dine-in',
+    table_name: (previewType || 'Dine-in') === 'Dine-in' ? 'Table 1' : '',
+    waiter_name: 'Asif Khan',
+    subtotal: 1410,
+    discount: 100,
+    tax: 0,
+    total: 1310
+  }
+  const sampleKot = {
+    kot_seq: 1,
+    token_no: 839,
+    order_type: previewType || 'Dine-in',
+    table_name: (previewType || 'Dine-in') === 'Dine-in' ? 'Table 1' : '',
+    waiter_name: 'Asif Khan',
+    time: new Date(),
+    items: sampleItems
+  }
+  const kotPrev = renderOnlineKotInner(sampleKot.items, sampleKot, sObj, '80mm')
+  const billPrev = renderOnlineBillInner(sampleOrder, sObj, '80mm')
+  return `
+    <style>${billPrev.css}</style>
+    <div style="display:flex;gap:14px;flex-wrap:wrap;justify-content:center;align-items:flex-start">
+      <div>
+        <div class="rcp d${kotPrev.design}" style="background:#fff;box-shadow:0 2px 10px rgba(0,0,0,.15);padding-bottom:6px">${kotPrev.body}</div>
+        <div style="text-align:center;font-size:11px;color:#57534E;margin-top:4px;font-weight:700">KOT</div>
+      </div>
+      <div>
+        <div class="rcp d${billPrev.design}" style="background:#fff;box-shadow:0 2px 10px rgba(0,0,0,.15);padding-bottom:6px">${billPrev.body}</div>
+        <div style="text-align:center;font-size:11px;color:#57534E;margin-top:4px;font-weight:700">Final Bill</div>
+      </div>
+    </div>
+  `
+}
+
+function updateOnlineSettingsPreview() {
+  const box = $('st_preview_box')
+  const mobBox = $('mr_preview_box')
+  if (box) {
+    const cur = {
+      ...settingsCache,
+      restaurant_name: $('st_restaurant_name') ? $('st_restaurant_name').value : settingsCache.restaurant_name,
+      address: $('st_address') ? $('st_address').value : settingsCache.address,
+      phone: $('st_phone') ? $('st_phone').value : settingsCache.phone,
+      footer: $('st_footer') ? $('st_footer').value : settingsCache.footer
+    }
+    box.innerHTML = buildSamplePreviewHtml(cur, settingsPreviewType)
+  }
+  if (mobBox) {
+    const cur = {
+      ...settingsCache,
+      restaurant_name: $('mr_name') ? $('mr_name').value : settingsCache.restaurant_name,
+      address: $('mr_addr') ? $('mr_addr').value : settingsCache.address,
+      phone: $('mr_phone') ? $('mr_phone').value : settingsCache.phone,
+      footer: $('mr_foot') ? $('mr_foot').value : settingsCache.footer
+    }
+    mobBox.innerHTML = buildSamplePreviewHtml(cur, settingsPreviewType)
+  }
+}
+
 function drawSettings() {
   const s = settingsCache || {}
   const users = staffData.users || []
   const waiters = staffData.waiters || []
   const tables = tablesList || []
 
-  const f = (k, label, type) => `<label class="f">${label}<input class="inp" id="st_${k}" type="${type || 'text'}" value="${esc(s[k])}" autocomplete="off"></label>`
+  const f = (k, label, type) => `<label class="f">${label}<input class="inp" id="st_${k}" type="${type || 'text'}" value="${esc(s[k])}" oninput="updateOnlineSettingsPreview()" autocomplete="off"></label>`
+  const curDesign = String(s.receipt_design || '1')
+  const curSize = String(s.receipt_size || 'medium')
+  const chipStyle = (active) => `flex:1;padding:8px 10px;border-radius:8px;border:${active ? '2px solid #9A3412' : '1px solid #D6CEBE'};background:${active ? '#FFF7ED' : '#fff'};color:${active ? '#9A3412' : '#44403C'};font-weight:${active ? '800' : '600'};font-size:12.5px;cursor:pointer`
 
   // Tab 1: Restaurant & Receipt
   const generalTabHtml = `
-    <div class="card" style="max-width:560px;display:grid;gap:14px">
-      <div>
-        <h3>Restaurant details</h3>
-        <div class="muted" style="font-size:13px;margin-top:2px">These details appear at the top and bottom of every printed receipt.</div>
+    <div style="display:flex;gap:18px;align-items:flex-start;flex-wrap:wrap">
+      <div class="card" style="flex:1 1 380px;max-width:480px;display:grid;gap:14px">
+        <div>
+          <h3>Restaurant details</h3>
+          <div class="muted" style="font-size:13px;margin-top:2px">These details appear at the top and bottom of every printed receipt.</div>
+        </div>
+        ${f('restaurant_name', 'Restaurant name')}
+        ${f('address', 'Address')}
+        ${f('phone', 'Phone')}
+        ${f('tax_percent', 'Tax (%) added to every bill', 'number')}
+        <label class="f">Message at the bottom of the bill (one line per row, leave empty for no footer)
+          <textarea class="inp" id="st_footer" rows="2" oninput="updateOnlineSettingsPreview()" style="resize:vertical;font-family:inherit">${esc(s.footer ?? '')}</textarea>
+        </label>
+        <div style="border-top:1px solid #EFE8DA;padding-top:10px;display:grid;gap:10px">
+          <div style="font-weight:700;font-size:14px">🧾 Receipt Design & Size</div>
+          <div>
+            <div class="muted" style="font-size:12px;margin-bottom:4px">Receipt Design</div>
+            <div style="display:flex;gap:8px">
+              ${[['1', 'Design 1: Classic'], ['2', 'Design 2: Modern'], ['3', 'Design 3: Elegant']].map(([v, l]) => `<button type="button" data-a="setdesign" data-v="${v}" style="${chipStyle(curDesign === v)}">${curDesign === v ? '✓ ' : ''}${l}</button>`).join('')}
+            </div>
+          </div>
+          <div>
+            <div class="muted" style="font-size:12px;margin-bottom:4px">Receipt Size</div>
+            <div style="display:flex;gap:8px">
+              ${[['narrow', 'Narrow'], ['medium', 'Medium'], ['full', 'Full']].map(([v, l]) => `<button type="button" data-a="setsize" data-v="${v}" style="${chipStyle(curSize === v)}">${curSize === v ? '✓ ' : ''}${l}</button>`).join('')}
+            </div>
+          </div>
+        </div>
+        <div id="smsg"></div>
+        <button class="pri" data-a="savesettings" style="min-height:44px">Save settings</button>
       </div>
-      ${f('restaurant_name', 'Restaurant name')}
-      ${f('address', 'Address')}
-      ${f('phone', 'Phone')}
-      ${f('tax_percent', 'Tax (%) added to every bill', 'number')}
-      ${f('footer', 'Message at the bottom of the bill')}
-      <div id="smsg"></div>
-      <button class="pri" data-a="savesettings" style="min-height:44px">Save settings</button>
+      <div class="card" style="flex:1 1 540px;background:#E9E6E1;display:grid;gap:12px">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+          <div>
+            <div style="font-weight:800;font-size:15px;color:#1C1917">Live Receipt Preview</div>
+            <div class="muted" style="font-size:12px">Design ${curDesign} (${curDesign === '1' ? 'Classic' : curDesign === '2' ? 'Modern' : 'Elegant'}) &bull; ${curSize.charAt(0).toUpperCase() + curSize.slice(1)}</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px">
+            <span style="font-size:12px;font-weight:700;color:#44403C">Preview as:</span>
+            ${['Dine-in', 'Takeaway', 'Delivery'].map((t) => `<button type="button" data-a="setprevtype" data-v="${t}" style="padding:5px 10px;border-radius:6px;border:${settingsPreviewType === t ? '1.5px solid #9A3412' : '1px solid #C7BFB1'};background:${settingsPreviewType === t ? '#9A3412' : '#fff'};color:${settingsPreviewType === t ? '#fff' : '#44403C'};font-size:12px;font-weight:700;cursor:pointer">${t}</button>`).join('')}
+          </div>
+        </div>
+        <div id="st_preview_box">${buildSamplePreviewHtml(s, settingsPreviewType)}</div>
+      </div>
     </div>
 
     <!-- Thermal printer fast print guide -->
@@ -4174,10 +4516,38 @@ const A = {
       renderMobile()
     }
   },
+  setdesign: (d) => {
+    const val = d.v || '1'
+    settingsCache = { ...settingsCache, receipt_design: val }
+    const cb = lsGet('cached_bootstrap', null)
+    if (cb && cb.settings) { cb.settings.receipt_design = val; lsSet('cached_bootstrap', cb) }
+    api('/api/settings', { receipt_design: val })
+    if (page === 'Settings') drawSettings()
+    if (mobSheet && mobSheet.t === 'rest') renderMobile()
+  },
+  setsize: (d) => {
+    const val = d.v || 'medium'
+    settingsCache = { ...settingsCache, receipt_size: val }
+    const cb = lsGet('cached_bootstrap', null)
+    if (cb && cb.settings) { cb.settings.receipt_size = val; lsSet('cached_bootstrap', cb) }
+    api('/api/settings', { receipt_size: val })
+    if (page === 'Settings') drawSettings()
+    if (mobSheet && mobSheet.t === 'rest') renderMobile()
+  },
+  setprevtype: (d) => {
+    settingsPreviewType = d.v || 'Dine-in'
+    updateOnlineSettingsPreview()
+    if (page === 'Settings') drawSettings()
+    if (mobSheet && mobSheet.t === 'rest') renderMobile()
+  },
   savesettings: async () => {
-    const body = {}
+    const body = {
+      receipt_design: String(settingsCache.receipt_design || '1'),
+      receipt_size: String(settingsCache.receipt_size || 'medium')
+    }
     for (const k of ['restaurant_name', 'address', 'phone', 'tax_percent', 'footer']) body[k] = $('st_' + k).value
     const r = await api('/api/settings', body)
+    if (r.ok) settingsCache = { ...settingsCache, ...body }
     $('smsg').innerHTML = `<span class="${r.ok ? 'ok' : 'err'}">${esc(r.ok ? 'Settings saved' : r.message)}</span>`
   },
   poscat: (d) => { billCat = d.id; drawBilling() },
@@ -4301,8 +4671,6 @@ const A = {
     if (!billTable) billTable = 'Table 1'
     billOrderType = 'Dine-in'
     const totals = calcOrderTotals(billCart, billDiscount, settingsCache.tax_percent || 0)
-    const tokenNo = billTokenNo || String(curOrderNo || Math.floor(100 + Math.random() * 900))
-    billTokenNo = tokenNo
     const payload = {
       table_name: billTable,
       order_type: 'Dine-in',
@@ -4313,11 +4681,15 @@ const A = {
       cart: JSON.parse(JSON.stringify(billCart)),
       printed_cart: JSON.parse(JSON.stringify(billPrintedCart)),
       kot_seq: Number(billKotSeq || 0),
-      token_no: tokenNo
+      token_no: billTokenNo || null
     }
     const r = await api('/api/active-orders', payload)
+    const tokenNo = (r && r.ok && r.token_no) ? String(r.token_no) : (billTokenNo || String(bumpLocalBillNo()))
+    billTokenNo = tokenNo
+    noteKnownBillNo(tokenNo)
     const orderData = {
       ...payload,
+      token_no: tokenNo,
       waiter: billWaiter || '',
       order_no: tokenNo,
       total: totals.total,
@@ -4499,6 +4871,7 @@ const A = {
     if (r.ok && r.bill) {
       billSaved = r.bill
       lastBillId = r.bill.id
+      noteKnownBillNo(r.bill.bill_no)
       billToast = isNoPrint
         ? `Bill #${pad(r.bill.bill_no)} saved!`
         : `Bill #${pad(r.bill.bill_no)} saved & printed!`
@@ -4506,7 +4879,9 @@ const A = {
       alert(r.message || 'Could not save bill. Please check your items and stock.')
       return
     } else {
-      const offNo = Math.floor(Math.random() * 8999) + 1000
+      const offNo = billTokenNo ? Number(billTokenNo) : bumpLocalBillNo()
+      noteKnownBillNo(offNo)
+      payload.bill_no = offNo
       billSaved = {
         bill_no: offNo,
         created_at: new Date().toLocaleString(),
@@ -4531,7 +4906,7 @@ const A = {
     billPrintedCart = []
     billKotSeq = 0
     billTokenNo = ''
-    curOrderNo = Math.floor(100 + Math.random() * 900)
+    curOrderNo = 0
     billDiscount = 0
     billCashAmount = 0
     billOnlineAmount = 0
@@ -4616,12 +4991,15 @@ const A = {
     const kotTitle = isReprint ? 'KOT (REPRINT)' : (seq > 1 ? `KOT #${seq} (ADD-ON ITEMS)` : `KITCHEN ORDER (KOT #${seq})`)
     if (billOrderType === 'Dine-in' && billTable) {
       await A.possavetableorder()
+    } else if (!billTokenNo) {
+      billTokenNo = String(bumpLocalBillNo())
     }
     await printKotNow({
       items: itemsToPrint,
       kot_seq: seq,
       kot_title: kotTitle,
-      token_no: billTokenNo || curOrderNo,
+      order_type: billOrderType,
+      token_no: billTokenNo || '',
       table_name: billOrderType === 'Dine-in' ? billTable : billOrderType,
       waiter_name: billWaiter
     })
@@ -5147,8 +5525,6 @@ async function mobHoldTableOrder() {
   if (!billTable) billTable = 'Table 1'
   billOrderType = 'Dine-in'
   const totals = calcOrderTotals(billCart, billDiscount, settingsCache.tax_percent || 0)
-  const tokenNo = billTokenNo || String(curOrderNo || Math.floor(100 + Math.random() * 900))
-  billTokenNo = tokenNo
   const payload = {
     table_name: billTable,
     order_type: 'Dine-in',
@@ -5159,11 +5535,15 @@ async function mobHoldTableOrder() {
     cart: JSON.parse(JSON.stringify(billCart)),
     printed_cart: JSON.parse(JSON.stringify(billPrintedCart)),
     kot_seq: Number(billKotSeq || 0),
-    token_no: tokenNo
+    token_no: billTokenNo || null
   }
   const r = await api('/api/active-orders', payload)
+  const tokenNo = (r && r.ok && r.token_no) ? String(r.token_no) : (billTokenNo || String(bumpLocalBillNo()))
+  billTokenNo = tokenNo
+  noteKnownBillNo(tokenNo)
   const orderData = {
     ...payload,
+    token_no: tokenNo,
     waiter: billWaiter || '',
     order_no: tokenNo,
     total: totals.total,
@@ -5241,12 +5621,15 @@ async function mobPrintKot() {
   const kotTitle = isReprint ? 'KOT (REPRINT)' : (seq > 1 ? `KOT #${seq} (ADD-ON ITEMS)` : `KITCHEN ORDER (KOT #${seq})`)
   if (billOrderType === 'Dine-in' && billTable) {
     await mobHoldTableOrder()
+  } else if (!billTokenNo) {
+    billTokenNo = String(bumpLocalBillNo())
   }
   const mode = await printKotNow({
     items: itemsToPrint,
     kot_seq: seq,
     kot_title: kotTitle,
-    token_no: billTokenNo || curOrderNo,
+    order_type: billOrderType,
+    token_no: billTokenNo || '',
     table_name: billOrderType === 'Dine-in' ? billTable : billOrderType,
     waiter_name: billWaiter
   })
@@ -5305,13 +5688,16 @@ async function mobFinishOrder(noPrint) {
 
   if (r && r.ok && r.bill) {
     lastBillId = r.bill.id
+    noteKnownBillNo(r.bill.bill_no)
     if (!noPrint) await printBillNow(r.bill)
     showMobToast(noPrint ? `Bill #${pad(r.bill.bill_no)} saved` : `Bill #${pad(r.bill.bill_no)} saved & printed`)
   } else if (r && !r.offline && r.status && r.status >= 400 && r.status < 500) {
     renderMobile()
     return showMobToast(r.message || 'Could not save bill')
   } else {
-    const offNo = Math.floor(Math.random() * 8999) + 1000
+    const offNo = billTokenNo ? Number(billTokenNo) : bumpLocalBillNo()
+    noteKnownBillNo(offNo)
+    payload.bill_no = offNo
     const offBill = { bill_no: offNo, created_at: new Date().toLocaleString(), ...payload }
     const q = lsGet('offline_bills_queue', [])
     if (!q.some((x) => x.id === payload.id)) q.push(payload)
@@ -5333,7 +5719,7 @@ async function mobFinishOrder(noPrint) {
   billCashAmount = 0
   billOnlineAmount = 0
   billClientUuid = genClientUuid()
-  curOrderNo = Math.floor(100 + Math.random() * 900)
+  curOrderNo = 0
   mobSheet = null
   renderMobile()
 
@@ -6193,22 +6579,41 @@ function renderMobileSheetHtml() {
     `
   } else if (mobSheet.t === 'rest') {
     const s = settingsCache || {}
+    const curDesign = String(s.receipt_design || '1')
+    const curSize = String(s.receipt_size || 'medium')
     inner = `
       <div class="row sp" style="margin-bottom:10px">
         <b style="font-size:18px">Restaurant & Receipt</b>
         <button class="btn s o" data-a="mobclosesheet">Close</button>
       </div>
       <div class="mu" style="margin-bottom:4px">Restaurant Name</div>
-      <input id="mr_name" value="${esc(s.restaurant_name || '')}" style="margin-bottom:8px">
+      <input id="mr_name" value="${esc(s.restaurant_name || '')}" oninput="updateOnlineSettingsPreview()" style="margin-bottom:8px">
       <div class="mu" style="margin-bottom:4px">Phone</div>
-      <input id="mr_phone" value="${esc(s.phone || '')}" style="margin-bottom:8px">
+      <input id="mr_phone" value="${esc(s.phone || '')}" oninput="updateOnlineSettingsPreview()" style="margin-bottom:8px">
       <div class="mu" style="margin-bottom:4px">Address</div>
-      <input id="mr_addr" value="${esc(s.address || '')}" style="margin-bottom:8px">
+      <input id="mr_addr" value="${esc(s.address || '')}" oninput="updateOnlineSettingsPreview()" style="margin-bottom:8px">
       <div class="mu" style="margin-bottom:4px">Tax (%)</div>
       <input id="mr_tax" type="number" min="0" value="${s.tax_percent || 0}" style="margin-bottom:8px">
-      <div class="mu" style="margin-bottom:4px">Receipt Footer</div>
-      <input id="mr_foot" value="${esc(s.footer || '')}" style="margin-bottom:12px">
-      <button class="btn" data-a="mobsavegeneral">Save Restaurant Settings</button>
+      <div class="mu" style="margin-bottom:4px">Receipt Footer (one line per row, empty = no footer)</div>
+      <textarea id="mr_foot" rows="2" oninput="updateOnlineSettingsPreview()" style="width:100%;padding:8px;border:1px solid #D6CEBE;border-radius:10px;margin-bottom:8px;font-family:inherit">${esc(s.footer ?? '')}</textarea>
+      <div class="mu" style="margin-bottom:4px">Receipt Design</div>
+      <div class="row" style="gap:6px;margin-bottom:8px">
+        ${[['1', 'Classic'], ['2', 'Modern'], ['3', 'Elegant']].map(([v, l]) => `<button type="button" class="btn s ${curDesign === v ? '' : 'o'}" style="flex:1" data-a="setdesign" data-v="${v}">${curDesign === v ? '✓ ' : ''}${l}</button>`).join('')}
+      </div>
+      <div class="mu" style="margin-bottom:4px">Receipt Size</div>
+      <div class="row" style="gap:6px;margin-bottom:10px">
+        ${[['narrow', 'Narrow'], ['medium', 'Medium'], ['full', 'Full']].map(([v, l]) => `<button type="button" class="btn s ${curSize === v ? '' : 'o'}" style="flex:1" data-a="setsize" data-v="${v}">${curSize === v ? '✓ ' : ''}${l}</button>`).join('')}
+      </div>
+      <button class="btn" data-a="mobsavegeneral" style="margin-bottom:12px">Save Restaurant Settings</button>
+      <div style="background:#E9E6E1;border-radius:12px;padding:10px">
+        <div class="row sp" style="margin-bottom:8px;flex-wrap:wrap;gap:6px">
+          <b style="font-size:13px">Live Preview</b>
+          <div class="row" style="gap:4px">
+            ${['Dine-in', 'Takeaway', 'Delivery'].map((t) => `<button type="button" class="btn s ${settingsPreviewType === t ? '' : 'o'}" style="padding:4px 8px;font-size:11px" data-a="setprevtype" data-v="${t}">${t}</button>`).join('')}
+          </div>
+        </div>
+        <div id="mr_preview_box">${buildSamplePreviewHtml(s, settingsPreviewType)}</div>
+      </div>
     `
   } else if (mobSheet.t === 'bt') {
     const connected = isBtConnected()
@@ -6947,7 +7352,9 @@ Object.assign(A, {
       phone: ($('mr_phone') ? $('mr_phone').value : '').trim(),
       address: ($('mr_addr') ? $('mr_addr').value : '').trim(),
       tax_percent: Number($('mr_tax') ? $('mr_tax').value : 0) || 0,
-      footer: ($('mr_foot') ? $('mr_foot').value : '').trim()
+      footer: ($('mr_foot') ? $('mr_foot').value : '').trim(),
+      receipt_design: String(settingsCache.receipt_design || '1'),
+      receipt_size: String(settingsCache.receipt_size || 'medium')
     }
     const r = await api('/api/settings', body)
     if (r && r.ok) {

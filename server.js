@@ -603,7 +603,9 @@ app.get(
       address: '',
       phone: r.phone || '',
       tax_percent: '0',
-      footer: 'Thank you! Visit again.'
+      footer: 'Thank you for dining with us!\nPlease visit again.',
+      receipt_design: '1',
+      receipt_size: 'medium'
     }
     for (const x of setR.rows) if (SETTING_KEYS.includes(x.key)) settings[x.key] = x.value
 
@@ -678,6 +680,33 @@ app.get(
   })
 )
 
+async function getCloudMaxBillNo(q, rid) {
+  const res = await q.query(
+    `SELECT GREATEST(
+       COALESCE((SELECT MAX(bill_no) FROM bills WHERE restaurant_id = $1), 0),
+       COALESCE((SELECT MAX(token_no) FROM active_orders WHERE restaurant_id = $1), 0),
+       COALESCE((SELECT NULLIF(regexp_replace(value, '[^0-9]', '', 'g'), '')::int FROM settings WHERE restaurant_id = $1 AND key = 'last_bill_no'), 0)
+     ) AS m`,
+    [rid]
+  )
+  return Math.max(0, Number(res.rows[0]?.m) || 0)
+}
+
+async function bumpCloudLastBillNo(q, rid, n) {
+  const v = Math.floor(Number(n) || 0)
+  if (v <= 0) return
+  const cur = await q.query("SELECT value FROM settings WHERE restaurant_id = $1 AND key = 'last_bill_no'", [rid])
+  const curVal = Math.floor(Number(cur.rows[0]?.value) || 0)
+  if (v > curVal) {
+    await q.query(
+      `INSERT INTO settings (restaurant_id, key, value, synced_at)
+       VALUES ($1, 'last_bill_no', $2, now())
+       ON CONFLICT (restaurant_id, key) DO UPDATE SET value = EXCLUDED.value, synced_at = now()`,
+      [rid, String(v)]
+    )
+  }
+}
+
 app.post(
   '/api/sync/bills',
   auth('restaurant'),
@@ -697,9 +726,13 @@ app.post(
     const client = await pool.connect()
     try {
       await client.query('BEGIN')
+      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [r.id])
       if (voidedList.length > 0) {
+        const voidBills = await client.query('SELECT COALESCE(MAX(bill_no), 0) AS m FROM bills WHERE restaurant_id = $1 AND id = ANY($2::uuid[])', [r.id, voidedList])
+        await bumpCloudLastBillNo(client, r.id, voidBills.rows[0]?.m)
         await client.query('DELETE FROM bills WHERE restaurant_id = $1 AND id = ANY($2::uuid[])', [r.id, voidedList])
       }
+      let maxSyncedBillNo = 0
       for (const b of list) {
         const okShape =
           b &&
@@ -738,8 +771,11 @@ app.post(
             JSON.stringify(items)
           ]
         )
+        const syncedNo = Math.floor(num(b.bill_no))
+        if (syncedNo > maxSyncedBillNo) maxSyncedBillNo = syncedNo
         accepted.push(b.id)
       }
+      if (maxSyncedBillNo > 0) await bumpCloudLastBillNo(client, r.id, maxSyncedBillNo)
       await client.query('COMMIT')
     } catch (e) {
       await client.query('ROLLBACK')
@@ -759,14 +795,15 @@ app.get(
   auth('restaurant'),
   wrap(async (req, res) => {
     const rid = req.auth.rid
-    const [actR, setR] = await Promise.all([
+    const [actR, setR, maxBillNo] = await Promise.all([
       pool.query(
         `SELECT table_name, order_type, waiter_id, waiter_name, guests, discount::float AS discount,
                 tax_percent::float AS tax_percent, cart, printed_cart, kot_seq, token_no, created_at, updated_at
          FROM active_orders WHERE restaurant_id = $1 ORDER BY created_at ASC`,
         [rid]
       ),
-      pool.query("SELECT value FROM settings WHERE restaurant_id = $1 AND key = 'tax_percent'", [rid])
+      pool.query("SELECT value FROM settings WHERE restaurant_id = $1 AND key = 'tax_percent'", [rid]),
+      getCloudMaxBillNo(pool, rid)
     ])
     const defaultTax = setR.rows[0] ? Math.max(Number(setR.rows[0].value) || 0, 0) : 0
     const active_orders = actR.rows.map((ao) => {
@@ -778,7 +815,7 @@ app.get(
       const total = Math.round((subtotal - disc + tax) * 100) / 100
       return { ...ao, cart, printed_cart: Array.isArray(ao.printed_cart) ? ao.printed_cart : [], subtotal, total }
     })
-    res.json({ ok: true, active_orders })
+    res.json({ ok: true, active_orders, max_bill_no: maxBillNo })
   })
 )
 
@@ -827,15 +864,9 @@ app.post(
       const ex = existingRes.rows[0]
       if (!tokenNo) tokenNo = ex && ex.token_no ? Number(ex.token_no) : null
       if (!tokenNo) {
-        const nxt = await client.query(
-          `SELECT GREATEST(
-             COALESCE((SELECT MAX(bill_no) FROM bills WHERE restaurant_id = $1), 0),
-             COALESCE((SELECT MAX(token_no) FROM active_orders WHERE restaurant_id = $1), 0)
-           ) + 1 AS n`,
-          [rid]
-        )
-        tokenNo = Number(nxt.rows[0].n) || 1
+        tokenNo = (await getCloudMaxBillNo(client, rid)) + 1
       }
+      await bumpCloudLastBillNo(client, rid, tokenNo)
       if (!Number.isFinite(kotSeq)) kotSeq = ex ? Number(ex.kot_seq) || 0 : 0
       const finalPrinted = printedCart !== null ? printedCart : ex && Array.isArray(ex.printed_cart) ? ex.printed_cart : []
 
@@ -1038,10 +1069,15 @@ app.post(
         paymentMethod = clean(`Split (Cash: Rs ${cashPart.toLocaleString()} | Online: Rs ${onlinePart.toLocaleString()})`, 60)
       }
 
-      // Bill numbering: reuse table's held token_no if provided and not yet used in bills
+      // Bill numbering: preserve offline bill_no if provided & unused, or held table token_no, else MAX + 1
       let billNo = null
+      const reqBillNo = Math.floor(num(b.bill_no))
+      if (reqBillNo > 0) {
+        const taken = await client.query('SELECT 1 FROM bills WHERE restaurant_id = $1 AND bill_no = $2', [r.id, reqBillNo])
+        if (!taken.rowCount) billNo = reqBillNo
+      }
       const reqToken = Math.floor(num(b.token_no))
-      if (reqToken > 0) {
+      if (!billNo && reqToken > 0) {
         const taken = await client.query('SELECT 1 FROM bills WHERE restaurant_id = $1 AND bill_no = $2', [r.id, reqToken])
         if (!taken.rowCount) billNo = reqToken
       }
@@ -1053,9 +1089,9 @@ app.post(
         }
       }
       if (!billNo) {
-        const maxRes = await client.query('SELECT COALESCE(MAX(bill_no), 0) + 1 AS next_bill_no FROM bills WHERE restaurant_id = $1', [r.id])
-        billNo = Number(maxRes.rows[0].next_bill_no) || 1
+        billNo = (await getCloudMaxBillNo(client, r.id)) + 1
       }
+      await bumpCloudLastBillNo(client, r.id, billNo)
 
       const createdAt = nowPkt()
       const storedItems = items.map(({ track_stock, ...rest }) => rest)
@@ -1191,6 +1227,7 @@ async function voidBillHandler(req, res) {
     }
 
     const bill = delRes.rows[0]
+    await bumpCloudLastBillNo(client, rid, bill.bill_no)
     const items = Array.isArray(bill.items) ? bill.items : []
     const touchedProds = new Set()
     for (const item of items) {
@@ -1388,6 +1425,7 @@ app.post(
     const settings = {}
     for (const x of s.rows) if (SETTING_KEYS.includes(x.key)) settings[x.key] = x.value
 
+    const maxBillNo = await getCloudMaxBillNo(pool, rid)
     await pool.query('UPDATE restaurants SET last_seen = now() WHERE id = $1', [rid])
     res.json({
       ok: true,
@@ -1399,6 +1437,7 @@ app.post(
       users: u.rows,
       waiters: w.rows,
       bills: bi.rows,
+      max_bill_no: maxBillNo,
       license: lic
     })
   })
@@ -1699,7 +1738,7 @@ app.patch(
 )
 
 // ---------- restaurant panel: settings ----------
-const SETTING_KEYS = ['restaurant_name', 'address', 'phone', 'tax_percent', 'footer']
+const SETTING_KEYS = ['restaurant_name', 'address', 'phone', 'tax_percent', 'footer', 'receipt_design', 'receipt_size']
 
 app.get(
   '/api/settings',
@@ -1712,7 +1751,9 @@ app.get(
       address: '',
       phone: r.phone || '',
       tax_percent: '0',
-      footer: 'Thank you! Visit again.'
+      footer: 'Thank you for dining with us!\nPlease visit again.',
+      receipt_design: '1',
+      receipt_size: 'medium'
     }
     const { rows } = await pool.query('SELECT key, value FROM settings WHERE restaurant_id = $1', [req.auth.rid])
     for (const x of rows) if (SETTING_KEYS.includes(x.key)) s[x.key] = x.value
