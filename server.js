@@ -150,7 +150,39 @@ const isEmail = (s) => typeof s === 'string' && s.length <= 120 && /^[^\s@]+@[^\
 const clean = (s, max = 120) => String(s ?? '').trim().slice(0, max)
 const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0)
 const isDate = (s) => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s)
-const isImage = (s) => s === '' || (typeof s === 'string' && s.startsWith('data:image/') && s.length <= 400000)
+const isImage = (s) => s === '' || (typeof s === 'string' && ((s.startsWith('data:image/') && s.length <= 400000) || (s.startsWith('https://res.cloudinary.com/') && s.length <= 500)))
+
+async function uploadToCloudinary(dataUri, rid, pid) {
+  const cloud = process.env.CLOUDINARY_CLOUD_NAME
+  const key = process.env.CLOUDINARY_API_KEY
+  const secret = process.env.CLOUDINARY_API_SECRET
+  if (!cloud || !key || !secret || !dataUri || !dataUri.startsWith('data:image/')) return dataUri
+  try {
+    const timestamp = Math.floor(Date.now() / 1000)
+    const folder = `pospoint/${rid}`
+    const public_id = pid
+    const toSign = `folder=${folder}&overwrite=true&public_id=${public_id}&timestamp=${timestamp}${secret}`
+    const signature = crypto.createHash('sha1').update(toSign).digest('hex')
+    const form = new URLSearchParams({
+      file: dataUri,
+      api_key: key,
+      timestamp: String(timestamp),
+      folder,
+      public_id,
+      overwrite: 'true',
+      signature
+    })
+    const resp = await fetch(`https://api.cloudinary.com/v1_1/${cloud}/image/upload`, {
+      method: 'POST',
+      body: form
+    })
+    const data = await resp.json()
+    if (data && data.secure_url) return data.secure_url
+  } catch (e) {
+    console.error('Cloudinary upload error:', e.message)
+  }
+  return dataUri
+}
 const bad = (res, message, code = 400) => res.status(code).json({ ok: false, message })
 
 function signImg(rid, pid) {
@@ -558,6 +590,7 @@ app.get(
       pool.query('SELECT id, name FROM categories WHERE restaurant_id = $1 AND is_active ORDER BY lower(name)', [rid]),
       pool.query(
         `SELECT id, category_id, name, (image <> '') AS has_image,
+                CASE WHEN image LIKE 'https://%' THEN image ELSE '' END AS ext_url,
                 CASE WHEN image <> '' THEN left(md5(image), 8) ELSE '' END AS img_v,
                 track_stock, stock, min_stock
          FROM products WHERE restaurant_id = $1 AND is_active ORDER BY lower(name)`,
@@ -583,7 +616,7 @@ app.get(
     for (const v of varR.rows) (byProduct[v.product_id] = byProduct[v.product_id] || []).push(v)
 
     const products = prodR.rows.map((x) => {
-      const image_url = x.has_image ? `/api/product-image/${rid}/${x.id}?v=${x.img_v}&sig=${signImg(rid, x.id)}` : ''
+      const image_url = x.ext_url || (x.has_image ? `/api/product-image/${rid}/${x.id}?v=${x.img_v}&sig=${signImg(rid, x.id)}` : '')
       return {
         id: x.id,
         category_id: x.category_id,
@@ -1315,7 +1348,10 @@ app.post(
       for (const p of arr(b.products, 5000)) {
         const name = clean(p && p.name)
         if (!isUuid(p && p.id) || !name) continue
-        const image = typeof p.image === 'string' && isImage(p.image) ? p.image : ''
+        let image = typeof p.image === 'string' && isImage(p.image) ? p.image : ''
+        if (image.startsWith('data:image/')) {
+          image = await uploadToCloudinary(image, rid, p.id)
+        }
         const track_stock = !!(p.track_stock && p.track_stock !== '0')
         const stock = Math.max(0, Math.floor(num(p.stock)))
         const min_stock = Math.max(0, Math.floor(num(p.min_stock)) || 5)
