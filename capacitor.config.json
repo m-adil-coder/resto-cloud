@@ -1,0 +1,16 @@
+{
+  "appId": "com.restopos.app",
+  "appName": "Resto POS",
+  "webDir": "www",
+  "server": {
+    "url": "https://pospoint.onrender.com/app.html",
+    "cleartext": false,
+    "allowNavigation": [
+      "pospoint.onrender.com"
+    ]
+  },
+  "android": {
+    "allowMixedContent": false,
+    "webContentsDebuggingEnabled": false
+  }
+}

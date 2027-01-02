@@ -5128,6 +5128,7 @@ async function syncOfflineQueue() {
   const q = lsGet('offline_bills_queue', [])
   if (!q.length) return
   let remaining = []
+  let authOrLicErr = ''
   for (const bill of q) {
     try {
       const res = await fetch('/api/orders', {
@@ -5135,9 +5136,14 @@ async function syncOfflineQueue() {
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
         body: JSON.stringify(bill)
       })
-      const d = await res.json()
-      if (!d.ok && res.status >= 500) remaining.push(bill)
-      // If 4xx validation error, drop invalid item instead of looping forever; if 2xx or duplicate, also resolved
+      const d = await res.json().catch(() => ({}))
+      if (res.status === 401 || res.status === 403 || (!d.ok && res.status >= 500)) {
+        remaining.push(bill)
+        if (res.status === 401 || res.status === 403) {
+          authOrLicErr = d.message || (res.status === 401 ? 'Session expired' : 'License expired or inactive')
+        }
+      }
+      // Only drop on 2xx success or non-auth 4xx validation error
     } catch {
       remaining.push(bill)
     }
@@ -5147,6 +5153,11 @@ async function syncOfflineQueue() {
     billToast = 'All offline bills synced to cloud!'
     if (page === 'Billing' && window.innerWidth > 768) drawBilling()
     else if (window.innerWidth <= 768 && typeof showMobToast === 'function') showMobToast('Offline bills synced')
+  } else if (authOrLicErr) {
+    const msg = `Sync paused (${authOrLicErr}). ${remaining.length} offline bill(s) kept safe.`
+    billToast = msg
+    if (page === 'Billing' && window.innerWidth > 768) drawBilling()
+    else if (window.innerWidth <= 768 && typeof showMobToast === 'function') showMobToast(msg)
   }
 }
 

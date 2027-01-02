@@ -108,6 +108,19 @@ const staticOpts = {
     }
   }
 }
+app.get('/', (req, res) => {
+  const ua = String(req.headers['user-agent'] || '')
+  const isAndroidApp = req.query.app === '1' || !!req.headers['x-requested-with'] || /\bwv\b/i.test(ua)
+  const target = isAndroidApp ? 'index.html' : 'landing.html'
+  const p = path.join(__dirname, 'public', target)
+  res.sendFile(fs.existsSync(p) ? p : path.join(__dirname, target))
+})
+
+app.get('/privacy', (req, res) => {
+  const p = path.join(__dirname, 'public', 'privacy.html')
+  res.sendFile(fs.existsSync(p) ? p : path.join(__dirname, 'privacy.html'))
+})
+
 app.use(express.static(path.join(__dirname, 'public'), staticOpts))
 app.use(express.static(__dirname, staticOpts))
 
@@ -127,6 +140,13 @@ app.get('/.well-known/assetlinks.json', (req, res) => {
 
 app.get('/download', (req, res) => {
   const url = process.env.DESKTOP_DOWNLOAD_URL || 'https://github.com/m-adil-coder/resto-cloud/releases/download/v1.0.0/resto-pos-1.0.0-setup.exe'
+  res.redirect(url)
+})
+
+app.get('/download-apk', (req, res) => {
+  const localApk = path.join(__dirname, 'public', 'pospoint.apk')
+  if (fs.existsSync(localApk)) return res.download(localApk, 'pospoint.apk')
+  const url = process.env.APK_DOWNLOAD_URL || 'https://github.com/m-adil-coder/resto-cloud/releases/download/v1.0.0/pospoint.apk'
   res.redirect(url)
 })
 
