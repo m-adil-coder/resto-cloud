@@ -139,14 +139,14 @@ app.get('/.well-known/assetlinks.json', (req, res) => {
 })
 
 app.get('/download', (req, res) => {
-  const url = process.env.DESKTOP_DOWNLOAD_URL || 'https://github.com/m-adil-coder/resto-cloud/releases/download/v1.0.0/resto-pos-1.0.0-setup.exe'
+  const url = process.env.DESKTOP_DOWNLOAD_URL || 'https://github.com/m-adil-coder/resto-cloud/releases/download/RestoPOS/resto-pos-1.0.0-setup.exe'
   res.redirect(url)
 })
 
 app.get('/download-apk', (req, res) => {
   const localApk = path.join(__dirname, 'public', 'pospoint.apk')
   if (fs.existsSync(localApk)) return res.download(localApk, 'pospoint.apk')
-  const url = process.env.APK_DOWNLOAD_URL || 'https://github.com/m-adil-coder/resto-cloud/releases/download/v1.0.0/pospoint.apk'
+  const url = process.env.APK_DOWNLOAD_URL || 'https://github.com/m-adil-coder/resto-cloud/releases/download/RestoPOS/pospoint.apk'
   res.redirect(url)
 })
 
